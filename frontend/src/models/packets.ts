@@ -7,7 +7,7 @@ export interface PacketInfo {
 }
 
 export interface WeatherAppId{
-  app_id: String
+  app_id: string
 }
 export interface DataLinkFrame {
   src_mac: string;
@@ -20,6 +20,8 @@ export interface IpPacketV4 {
   dst: string;
   protocol: number;
   ttl: number;
+  header_len: number;
+  total_len: number;
 }
 
 export interface Datagram{
@@ -28,6 +30,8 @@ export interface Datagram{
     seq: number;
     ack: number;
     flags: number;
+    header_len: number;
+    payload?: string | null;
   };
 
 export interface ErrorResponse {
@@ -41,7 +45,3 @@ export type FilterParams = {
   src_port? : number,
   dst_port? : number
 }
-export type SubRow = {
-  type: "DataLink" | "Ip" | "Transport";
-  data: Record<string, any>;
-};

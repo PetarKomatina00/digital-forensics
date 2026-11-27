@@ -1,209 +1,219 @@
-use std::fs;
-use std::io::{self, Write};
-
-use crate::endpoints::{export_pdf, get_filter_packets};
-use crate::models::{
-    DataLinkFrame, Datagram, ErrorResponse, IpPacketV4, PacketFilter, PacketInfo, WeatherAppId,
+use axum::{
+    Router,
+    routing::{get, post},
 };
-use crate::{constants, endpoints, utility};
-use axum::routing::post;
-use axum::{http, Json};
-use axum::{Router, routing::get};
-use bytes::Bytes;
-use genpdf::elements::{LinearLayout, Paragraph};
-use genpdf::{elements, fonts, Document};
-use pcap::{Capture, Packet};
-use std::io::Cursor;
-fn get_weather_appid(packet_info: &mut PacketInfo) {
-    let http = packet_info
-        .transport
-        .as_ref()
-        .unwrap()
-        .payload
-        .as_ref()
-        .unwrap();
+use pcap::{Capture, Linktype, Packet};
 
-    let marker = "appid=";
-    let app_id: Option<usize> = http.find(marker);
-    if app_id.is_some() {
-        let start_app_id = app_id.unwrap() + marker.len();
-        let rest = &http[start_app_id..];
-        let end_app_id = rest.find('&').unwrap_or(rest.len());
-        let weather_app_id = WeatherAppId {
-            app_id: rest[..end_app_id].to_string(),
-        };
-        packet_info.http = Some(weather_app_id);
-    }
-}
-fn check_if_payload_exists(ip_header_len: u8, ip_total_len: u16, transport_header_len: u8) -> bool {
-    //println!("IP header {} TCP Header {} IP total {}", ip_header_len, transport_header_len, ip_total_len);
-    //These are valuated in words. 1 word is 4 Bytes. Need to compare bytes
-    let ip_header_len_bytes = (ip_header_len as u16);
-    let tcp_header_len_bytes = (transport_header_len as u16);
+use crate::{
+    constants, endpoints,
+    models::{
+        DataLinkFrame, Datagram, ErrorResponse, IpPacketV4, PacketFilter, PacketInfo, WeatherAppId,
+    },
+    utility::{convert_8_to_16, convert_8_to_32, ip_addr_to_string, mac_to_string},
+};
 
-    if ip_header_len_bytes + tcp_header_len_bytes >= ip_total_len {
-        return false;
-    }
-    let payload_len = ip_total_len - (ip_header_len_bytes + tcp_header_len_bytes);
-    payload_len > 0
-}
-pub fn get_data_link_frame(packet: &Packet<'_>, packet_info: &mut PacketInfo) {
-    let data_link_frame = DataLinkFrame {
-        src_mac: utility::mac_to_string(&packet[0..6]),
-        dst_mac: utility::mac_to_string(&packet[6..12]),
-        ethertype: utility::convert_8_to_16(&packet[12..14]),
+fn decode_packet(packet: &Packet<'_>) -> PacketInfo {
+    let mut info = PacketInfo {
+        packet_size: Some(packet.header.len),
+        ..Default::default()
     };
-    packet_info.data_link = Some(data_link_frame);
-}
-pub fn get_ipv4_internet_packet(packet: &Packet<'_>, packet_info: &mut PacketInfo) {
-    let ip_packet = IpPacketV4 {
-        src: utility::ip_addr_to_string(&packet[26..30]),
-        dst: utility::ip_addr_to_string(&packet[30..34]),
-        protocol: packet[23],
-        ttl: packet[22],
-        header_len: packet[14] & 0x0F,
-        total_len: utility::convert_8_to_16(&packet[16..18]),
+    let Some(ethernet) = packet.get(..14) else {
+        return info;
     };
-    packet_info.ip = Some(ip_packet);
-}
-pub fn get_transport_datagram_tcp(packet: &Packet<'_>, packet_info: &mut PacketInfo) {
-    if packet_info.ip.as_ref().unwrap().protocol == 6 {
-        let mut datagram = Datagram {
-            src_port: utility::convert_8_to_16(&packet[34..36]),
-            dst_port: utility::convert_8_to_16(&packet[36..38]),
-            seq: utility::convert_8_to_32(&packet[38..42]),
-            ack: utility::convert_8_to_32(&packet[42..46]),
-            header_len: utility::get_header_len(&packet[46]),
-            flags: utility::convert_8_to_16(&packet[46..48]) & 0x0FFF,
-            payload: None,
-        };
-        datagram.payload = get_tcp_payload(&packet, packet_info, datagram.header_len);
-        packet_info.transport = Some(datagram);
-    }
-}
-fn get_tcp_payload(
-    packet: &Packet<'_>,
-    packet_info: &mut PacketInfo,
-    transport_header_len: u8,
-) -> Option<String> {
-    let ip_header_len = packet_info.ip.as_ref().unwrap().header_len;
-    let ip_total_len = packet_info.ip.as_ref().unwrap().total_len;
+    let ethertype = convert_8_to_16(&ethernet[12..14]);
+    info.data_link = Some(DataLinkFrame {
+        dst_mac: mac_to_string(&ethernet[..6]),
+        src_mac: mac_to_string(&ethernet[6..12]),
+        ethertype,
+    });
 
-    if !check_if_payload_exists(ip_header_len, ip_total_len, transport_header_len) {
+    let Some(ip) = packet
+        .get(14..34)
+        .filter(|ip| ethertype == 0x0800 && ip[0] >> 4 == 4)
+    else {
+        return info;
+    };
+    let header_words = ip[0] & 0x0F;
+    let header_len = usize::from(header_words) * 4;
+    let total_len = convert_8_to_16(&ip[2..4]);
+    if header_len < 20 || header_len > usize::from(total_len) || packet.len() < 14 + header_len {
+        return info;
+    }
+
+    info.ip = Some(IpPacketV4 {
+        src: ip_addr_to_string(&ip[12..16]),
+        dst: ip_addr_to_string(&ip[16..20]),
+        protocol: ip[9],
+        ttl: ip[8],
+        header_len: header_words,
+        total_len,
+    });
+    let fragment_offset = convert_8_to_16(&ip[6..8]) & 0x1FFF;
+    if ip[9] != 6 || fragment_offset != 0 {
+        return info;
+    }
+    let ip_end = (14 + usize::from(total_len)).min(packet.len());
+    let tcp = &packet[14 + header_len..ip_end];
+    if tcp.len() < 20 {
+        return info;
+    }
+    let tcp_header_words = tcp[12] >> 4;
+    let tcp_header_len = usize::from(tcp_header_words) * 4;
+    if !(20..=tcp.len()).contains(&tcp_header_len) {
+        return info;
+    }
+    let payload = std::str::from_utf8(&tcp[tcp_header_len..])
+        .ok()
+        .filter(|text| !text.is_empty());
+    info.transport = Some(Datagram {
+        src_port: convert_8_to_16(&tcp[0..2]),
+        dst_port: convert_8_to_16(&tcp[2..4]),
+        seq: convert_8_to_32(&tcp[4..8]),
+        ack: convert_8_to_32(&tcp[8..12]),
+        flags: convert_8_to_16(&tcp[12..14]) & 0x0FFF,
+        header_len: tcp_header_words,
+        payload: payload.map(str::to_owned),
+    });
+    info.http = payload.and_then(weather_app_id);
+    info
+}
+
+fn weather_app_id(payload: &str) -> Option<WeatherAppId> {
+    let mut request = payload.lines().next()?.split_whitespace();
+    let method = request.next()?;
+    let target = request.next()?;
+    if !matches!(
+        method,
+        "GET" | "POST" | "PUT" | "PATCH" | "HEAD" | "DELETE" | "OPTIONS"
+    ) || !request.next()?.starts_with("HTTP/")
+    {
         return None;
     }
-    let ip_header_len = (ip_header_len as usize) * 4;
-    let tcp_header_len = (transport_header_len as usize) * 4;
-    let payload_start = 14 + ip_header_len + tcp_header_len;
-
-    let payload = &packet[payload_start..];
-    if !payload.is_empty() {
-        if let Ok(text) = std::str::from_utf8(payload) {
-            return Some(text.to_string());
-        }
-    }
-
-    None
+    let (_, query) = target.split_once('?')?;
+    query.split('&').find_map(|part| {
+        let id = part.strip_prefix("appid=")?;
+        (!id.is_empty()).then(|| WeatherAppId {
+            app_id: id.to_owned(),
+        })
+    })
 }
+
 pub fn load_pcap_packets(path: &str) -> Result<Vec<PacketInfo>, ErrorResponse> {
-    let mut packets: Vec<PacketInfo> = Vec::new();
-    match Capture::from_file(path) {
-        Ok(mut cap) => {
-            // let mut offset = 0;
-            let mut packet_num = 1;
-            while let Ok(packet) = cap.next_packet() {
-                let mut packet_info = PacketInfo::default();
-
-                packet_info.packet_size = Some(packet.header.len);
-                get_data_link_frame(&packet, &mut packet_info);
-                get_ipv4_internet_packet(&packet, &mut packet_info);
-                get_transport_datagram_tcp(&packet, &mut packet_info);
-                if packet_info.transport.as_ref().unwrap().payload.is_some() {
-                    get_weather_appid(&mut packet_info);
-                } else {
-                    packet_info.http = None
-                }
-                packets.push(packet_info);
-                packet_num += 1;
-            }
-            Ok(packets)
-        }
-        Err(err) => {
-            eprintln!("Could not open pcap file: {}", err);
-            Err(ErrorResponse {
-                code: constants::PCAP_FILE_ERR_CODE.to_string(),
-                error: err.to_string(),
-            })
+    let mut capture = Capture::from_file(path).map_err(capture_error)?;
+    if capture.get_datalink() != Linktype::ETHERNET {
+        return Err(ErrorResponse {
+            code: "Unsupported capture".into(),
+            error: "An Ethernet capture is required".into(),
+        });
+    }
+    let mut packets = Vec::new();
+    loop {
+        match capture.next_packet() {
+            Ok(packet) => packets.push(decode_packet(&packet)),
+            Err(pcap::Error::NoMorePackets) => return Ok(packets),
+            Err(error) => return Err(capture_error(error)),
         }
     }
 }
-pub fn _print_packets_in_pcap(packets: Vec<PacketInfo>) {
-    let mut packet_number = 1;
-    for packet in packets {
 
-        packet_number += 1;
+fn capture_error(error: pcap::Error) -> ErrorResponse {
+    ErrorResponse {
+        code: constants::PCAP_FILE_ERR_CODE.into(),
+        error: error.to_string(),
     }
 }
+
 pub fn filter_packets(packets: Vec<PacketInfo>, filter: &PacketFilter) -> Vec<PacketInfo> {
     packets
-        .iter()
-        .filter(|pck| {
-            if let Some(src) = &filter.src_ip {
-                if *pck.ip.as_ref().unwrap().src != *src {
-                    return false;
-                }
-            }
-            if let Some(dst) = &filter.dst_ip {
-                if *pck.ip.as_ref().unwrap().dst != *dst {
-                    return false;
-                }
-            }
-            if let Some(port) = filter.src_port {
-                if pck.transport.as_ref().unwrap().src_port != port {
-                    return false;
-                }
-            }
-            if let Some(port) = filter.dst_port {
-                if pck.transport.as_ref().unwrap().dst_port != port {
-                    return false;
-                }
-            }
-            true
+        .into_iter()
+        .filter(|packet| {
+            filter
+                .src_ip
+                .as_ref()
+                .is_none_or(|src| packet.ip.as_ref().is_some_and(|ip| &ip.src == src))
+                && filter
+                    .dst_ip
+                    .as_ref()
+                    .is_none_or(|dst| packet.ip.as_ref().is_some_and(|ip| &ip.dst == dst))
+                && filter.src_port.is_none_or(|src| {
+                    packet
+                        .transport
+                        .as_ref()
+                        .is_some_and(|tcp| tcp.src_port == src)
+                })
+                && filter.dst_port.is_none_or(|dst| {
+                    packet
+                        .transport
+                        .as_ref()
+                        .is_some_and(|tcp| tcp.dst_port == dst)
+                })
         })
-        .cloned()
         .collect()
 }
 
-pub fn generate_pdf_report(packets: Vec<PacketInfo>) -> Vec<u8> {
-    let font_family = genpdf::fonts::from_files("src/assets/fonts", "DejaVuSans", None)
-        .expect("Failed to load font family");
-
-    let mut doc = genpdf::Document::new(font_family);
-
-    for (index, packet) in packets.iter().enumerate(){
-        let text = format!("Packet number: {index}");
-        let frame = format!("{:?}", packet.data_link);
-        let ip = format!("{:?}", packet.ip);
-        let datagram = format!("{:?}", packet.transport);
-        let http = format!("{:?}", packet.http);
-
-        let mut layout = LinearLayout::vertical();
-        layout.push(Paragraph::new(text));
-        layout.push(Paragraph::new(frame));
-        layout.push(Paragraph::new(ip));
-        layout.push(Paragraph::new(datagram));
-        layout.push(Paragraph::new(http));
-
-        doc.push(layout);
-    }
-
-    let mut buffer = std::io::Cursor::new(Vec::new());
-    doc.render(&mut buffer).expect("Failed to render PDF");
-    buffer.into_inner()
-}
 pub fn router() -> Router {
     Router::new()
         .route("/", get(endpoints::get_pcap_packets))
-        .route("/filter", get(get_filter_packets))
-        .route("/export", post(export_pdf))
+        .route("/filter", get(endpoints::get_filter_packets))
+        .route("/export", post(endpoints::export_pdf))
+}
+
+#[cfg(test)]
+mod tests {
+    use pcap::PacketHeader;
+
+    use super::*;
+
+    fn decode(bytes: &[u8]) -> PacketInfo {
+        let header = PacketHeader {
+            ts: unsafe { std::mem::zeroed() },
+            caplen: bytes.len() as u32,
+            len: bytes.len() as u32,
+        };
+        decode_packet(&Packet::new(&header, bytes))
+    }
+
+    #[test]
+    fn short_ethernet_frames_keep_their_lengths() {
+        let info = decode(&[0; 8]);
+        assert_eq!(info.packet_size, Some(8));
+        assert!(info.data_link.is_none());
+        assert!(info.ip.is_none());
+    }
+
+    #[test]
+    fn udp_metadata_survives_without_a_tcp_header() {
+        let mut frame = [0; 42];
+        frame[5] = 2;
+        frame[11] = 1;
+        frame[12..14].copy_from_slice(&[0x08, 0x00]);
+        frame[14] = 0x45;
+        frame[17] = 28;
+        frame[23] = 17;
+
+        let packet = decode(&frame);
+        let ethernet = packet.data_link.as_ref().unwrap();
+        assert_eq!(ethernet.src_mac, "00:00:00:00:00:01");
+        assert_eq!(ethernet.dst_mac, "00:00:00:00:00:02");
+        assert_eq!(packet.ip.as_ref().unwrap().protocol, 17);
+        assert!(packet.transport.is_none());
+        let filter = PacketFilter {
+            src_ip: None,
+            dst_ip: None,
+            src_port: Some(80),
+            dst_port: None,
+        };
+        assert!(filter_packets(vec![packet], &filter).is_empty());
+    }
+
+    #[test]
+    fn app_id_is_read_from_the_http_query() {
+        assert_eq!(
+            weather_app_id("GET /weather?appid=demo HTTP/1.1\r\n")
+                .unwrap()
+                .app_id,
+            "demo"
+        );
+        assert!(weather_app_id("HTTP/1.1 200 OK\r\n\r\nappid=demo").is_none());
+    }
 }
