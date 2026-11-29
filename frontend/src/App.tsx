@@ -1,3 +1,5 @@
+import { useState } from "react";
+import type { ImportedCapture } from "./models/packets";
 import { NavLink, Route, Routes } from "react-router-dom";
 import { ToastContainer } from "react-toastify";
 import { Home } from "./components/Home";
@@ -6,6 +8,7 @@ import "react-toastify/dist/ReactToastify.css";
 import "./App.css";
 
 export default function App() {
+  const [capture, setCapture] = useState<ImportedCapture>();
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -23,8 +26,8 @@ export default function App() {
       </header>
       <main className="workspace">
         <Routes>
-          <Route path="/" element={<Home />} />
-          <Route path="/histogram" element={<Histogram />} />
+          <Route path="/" element={<Home capture={capture} onImport={setCapture} />} />
+          <Route path="/histogram" element={<Histogram capture={capture} />} />
         </Routes>
       </main>
       <ToastContainer position="bottom-right" theme="dark" />

@@ -26,6 +26,8 @@
 h1 { margin: 9px 0 7px; font-size: clamp(34px, 4.5vw, 52px); line-height: 1.06; letter-spacing: -.045em; }
 p { color: var(--muted); margin: 0; }
 .page-heading p { font-size: 15px; line-height: 1.5; }
+.heading-actions { flex-wrap: wrap; }
+.capture-filename { margin-top: 6px; overflow-wrap: anywhere; }
 .heading-actions, .filter-actions { display: flex; gap: 10px; align-items: center; }
 .button { min-height: 40px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 0 14px; border-radius: 8px; border: 1px solid transparent; cursor: pointer; text-decoration: none; white-space: nowrap; font-size: 13px; font-weight: 700; }
 .button:disabled, .row-toggle:disabled { opacity: .48; cursor: default; }

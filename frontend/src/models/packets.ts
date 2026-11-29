@@ -45,3 +45,8 @@ export type FilterParams = {
   src_port? : number,
   dst_port? : number
 }
+
+export interface ImportedCapture {
+  filename: string;
+  packets: PacketInfo[];
+}

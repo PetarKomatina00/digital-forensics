@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
-import type { FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { ChangeEvent, FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { toast } from "react-toastify";
-import { fetch_all_data, fetch_export_pdf, fetch_filtered_data } from "../api/api";
-import type { PacketInfo } from "../models/packets";
+import { fetch_all_data, fetch_export_pdf, fetch_filtered_data, import_capture } from "../api/api";
+import type { ImportedCapture, PacketInfo } from "../models/packets";
 import PcapTable from "./PcapTable";
 
 const emptyFilters = { src_ip: "", dst_ip: "", src_port: "", dst_port: "" };
@@ -14,7 +14,14 @@ const fields = [
   { name: "dst_port", label: "Destination port", placeholder: "Any port" },
 ] as const;
 
-export function Home() {
+interface HomeProps {
+  capture: ImportedCapture | undefined;
+  onImport: (capture: ImportedCapture) => void;
+}
+
+export function Home({ capture, onImport }: HomeProps) {
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [importing, setImporting] = useState(false);
   const [packets, setPackets] = useState<PacketInfo[]>([]);
   const [filters, setFilters] = useState(emptyFilters);
   const [filtered, setFiltered] = useState(false);
@@ -27,21 +34,57 @@ export function Home() {
     setError("");
     const active = Object.values(values).some((value) => value.trim() !== "");
     try {
-      setPackets(active ? await fetch_filtered_data({
+      const query = {
         src_ip: values.src_ip.trim(),
         dst_ip: values.dst_ip.trim(),
         ...(values.src_port !== "" ? { src_port: Number(values.src_port) } : {}),
         ...(values.dst_port !== "" ? { dst_port: Number(values.dst_port) } : {}),
-      }) : await fetch_all_data());
+      };
+      if (capture) {
+        setPackets(active ? capture.packets.filter((packet) =>
+          (!query.src_ip || packet.ip?.src === query.src_ip) &&
+          (!query.dst_ip || packet.ip?.dst === query.dst_ip) &&
+          (query.src_port === undefined || packet.transport?.src_port === query.src_port) &&
+          (query.dst_port === undefined || packet.transport?.dst_port === query.dst_port)
+        ) : capture.packets);
+      } else {
+        setPackets(active ? await fetch_filtered_data(query) : await fetch_all_data());
+      }
       setFiltered(active);
     } catch (err) {
       setError(err instanceof Error ? err.message : "The capture could not be loaded.");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [capture]);
 
   useEffect(() => { void loadPackets(emptyFilters); }, [loadPackets]);
+
+  async function chooseCapture(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (!file) return;
+    if (!/\.(pcapng|pcap)$/i.test(file.name)) {
+      toast.error("Choose a .pcap or .pcapng file.");
+      return;
+    }
+    if (file.size > 16 * 1024 * 1024) {
+      toast.error("Choose a capture up to 16 MiB.");
+      return;
+    }
+
+    setImporting(true);
+    try {
+      const imported = await import_capture(file);
+      setFilters(emptyFilters);
+      onImport({ filename: file.name, packets: imported });
+      toast.success(`Imported ${imported.length.toLocaleString()} packets.`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "The capture could not be imported.");
+    } finally {
+      setImporting(false);
+    }
+  }
 
   async function exportReport() {
     setExporting(true);
@@ -77,10 +120,15 @@ export function Home() {
           <div className="eyebrow"><span /> Capture workspace</div>
           <h1>Packet explorer</h1>
           <p>Inspect packet metadata, narrow your results, and export a forensic report.</p>
+          {capture && <p className="capture-filename">Capture: {capture.filename}</p>}
         </div>
         <div className="heading-actions">
+          <input ref={fileInput} type="file" hidden accept=".pcap,.pcapng" aria-label="Capture file" onChange={chooseCapture} />
+          <button className="button secondary" type="button" disabled={loading || importing} onClick={() => fileInput.current?.click()}>
+            {importing ? "Importing…" : "Import capture"}
+          </button>
           <Link className="button secondary" to="/histogram" state={{ data: packets }}>View traffic analysis <span aria-hidden="true">→</span></Link>
-          <button className="button primary" onClick={exportReport} disabled={loading || exporting || !packets.length}>
+          <button className="button primary" onClick={exportReport} disabled={loading || importing || exporting || !packets.length}>
             <span aria-hidden="true">↓</span> {exporting ? "Generating PDF…" : "Export PDF"}
           </button>
         </div>
@@ -107,11 +155,11 @@ export function Home() {
             </label>;
           })}
           <div className="filter-actions">
-            <button className="button secondary" type="button" disabled={loading} onClick={() => {
+            <button className="button secondary" type="button" disabled={loading || importing} onClick={() => {
               setFilters(emptyFilters);
               void loadPackets(emptyFilters);
             }}>Reset</button>
-            <button className="button apply" type="submit" disabled={loading}>Apply filters</button>
+            <button className="button apply" type="submit" disabled={loading || importing}>Apply filters</button>
           </div>
         </form>
       </section>

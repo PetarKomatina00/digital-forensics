@@ -9,7 +9,7 @@ async function readPackets(path: string): Promise<PacketInfo[]> {
     throw new Error("Cannot connect to the capture API. Check that the backend is running.");
   }
   if (response.status === 404) {
-    throw new Error("The backend could not open get_endpoint.pcapng.");
+    return [];
   }
   if (!response.ok) throw new Error("The capture could not be loaded.");
   return response.json();
@@ -25,6 +25,23 @@ export function fetch_filtered_data(filters: FilterParams): Promise<PacketInfo[]
 
 export function fetch_all_data(): Promise<PacketInfo[]> {
   return readPackets("/");
+}
+
+export async function import_capture(file: File): Promise<PacketInfo[]> {
+  const query = new URLSearchParams({ filename: file.name });
+  let response: Response;
+  try {
+    response = await fetch(`${backend}/import?${query}`, {
+      method: "POST",
+      body: file,
+    });
+  } catch {
+    throw new Error("Cannot connect to the capture API. Check that the backend is running.");
+  }
+  if (response.status === 413) throw new Error("Choose a capture up to 16 MiB.");
+  if (response.status === 415 || response.status === 422) throw new Error(await response.text());
+  if (!response.ok) throw new Error("The capture could not be imported.");
+  return response.json();
 }
 
 export async function fetch_export_pdf(packets: PacketInfo[]): Promise<void> {

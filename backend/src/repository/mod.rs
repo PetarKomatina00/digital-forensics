@@ -1,8 +1,10 @@
 use axum::{
     Router,
+    extract::DefaultBodyLimit,
     routing::{get, post},
 };
 use pcap::{Capture, Linktype, Packet};
+use std::path::Path;
 
 use crate::{
     constants, endpoints,
@@ -98,7 +100,7 @@ fn weather_app_id(payload: &str) -> Option<WeatherAppId> {
     })
 }
 
-pub fn load_pcap_packets(path: &str) -> Result<Vec<PacketInfo>, ErrorResponse> {
+pub fn load_pcap_packets(path: impl AsRef<Path>) -> Result<Vec<PacketInfo>, ErrorResponse> {
     let mut capture = Capture::from_file(path).map_err(capture_error)?;
     if capture.get_datalink() != Linktype::ETHERNET {
         return Err(ErrorResponse {
@@ -155,7 +157,15 @@ pub fn router() -> Router {
     Router::new()
         .route("/", get(endpoints::get_pcap_packets))
         .route("/filter", get(endpoints::get_filter_packets))
-        .route("/export", post(endpoints::export_pdf))
+        .route("/health", get(|| async { "ok" }))
+        .route(
+            "/import",
+            post(endpoints::import_capture).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route(
+            "/export",
+            post(endpoints::export_pdf).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
 }
 
 #[cfg(test)]

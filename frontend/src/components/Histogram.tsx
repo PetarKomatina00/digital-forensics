@@ -1,12 +1,12 @@
 import { useEffect, useState } from "react";
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { Link, useLocation } from "react-router-dom";
-import type { PacketInfo } from "../models/packets";
+import type { ImportedCapture, PacketInfo } from "../models/packets";
 import { fetch_all_data } from "../api/api";
 
-export function Histogram() {
+export function Histogram({ capture }: { capture: ImportedCapture | undefined }) {
   const location = useLocation();
-  const passed = (location.state as { data?: PacketInfo[] } | null)?.data;
+  const passed = (location.state as { data?: PacketInfo[] } | null)?.data ?? capture?.packets;
   const [loaded, setLoaded] = useState<PacketInfo[]>();
   const [error, setError] = useState(false);
 

@@ -46,7 +46,7 @@ export default function PcapTable({ packets, filtered, loading, error, onRetry }
       </div>
       {loading ? <div className="table-status" role="status">Loading capture…</div> : error ? (
         <div className="table-status" role="alert"><p>{error}</p><button className="button secondary" onClick={onRetry}>Retry</button></div>
-      ) : !packets.length ? <div className="table-status" role="status">{filtered ? "No packets match these filters." : "The capture contains no packets."}</div> : (
+      ) : !packets.length ? <div className="table-status" role="status">{filtered ? "No packets match these filters." : "No packets to display. Import a .pcap or .pcapng file to get started."}</div> : (
         <>
           <div className="table-scroll">
             <table>

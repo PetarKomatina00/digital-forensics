@@ -1,8 +1,12 @@
 use axum::{
     Json,
+    body::Bytes,
     extract::Query,
     http::{HeaderMap, StatusCode, header},
 };
+
+use serde::Deserialize;
+use std::{io::Write, path::Path};
 
 use crate::{
     constants,
@@ -10,6 +14,51 @@ use crate::{
     report::generate_pdf_report,
     repository::{filter_packets, load_pcap_packets},
 };
+
+#[derive(Deserialize)]
+pub struct ImportQuery {
+    filename: String,
+}
+
+pub async fn import_capture(
+    Query(query): Query<ImportQuery>,
+    body: Bytes,
+) -> Result<Json<Vec<PacketInfo>>, (StatusCode, &'static str)> {
+    let extension = Path::new(&query.filename)
+        .extension()
+        .and_then(|extension| extension.to_str());
+    if !extension.is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("pcap") || extension.eq_ignore_ascii_case("pcapng")
+    }) {
+        return Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Choose a .pcap or .pcapng file.",
+        ));
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let mut file = tempfile::NamedTempFile::new().map_err(import_io_error)?;
+        file.write_all(&body).map_err(import_io_error)?;
+        load_pcap_packets(file.path()).map(Json).map_err(|error| {
+            let message = if error.code == "Unsupported capture" {
+                "This capture uses an unsupported link type. Import an Ethernet capture."
+            } else {
+                "The file could not be read as a PCAP or PCAPNG capture."
+            };
+            (StatusCode::UNPROCESSABLE_ENTITY, message)
+        })
+    })
+    .await
+    .map_err(import_io_error)?
+}
+
+fn import_io_error(error: impl std::fmt::Display) -> (StatusCode, &'static str) {
+    eprintln!("Capture import failed: {error}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "The capture could not be imported.",
+    )
+}
 
 pub async fn export_pdf(
     Json(packets): Json<Vec<PacketInfo>>,
